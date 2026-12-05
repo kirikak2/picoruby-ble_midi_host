@@ -695,7 +695,17 @@ static int gap_event(struct ble_gap_event *event, void *arg)
  * The gem's task: scans, connects, TX
  * ------------------------------------------------------------------- */
 
+static void start_scan_locked(bool user, uint32_t ms);
+
+/* Claim and start under the owner's procedure lock (nimble_owner.h) */
 static void start_scan(bool user, uint32_t ms)
+{
+    picoruby_nimble_proc_lock();
+    start_scan_locked(user, ms);
+    picoruby_nimble_proc_unlock();
+}
+
+static void start_scan_locked(bool user, uint32_t ms)
 {
     if (!s_held || !picoruby_nimble_synced()) {
         s_scanning = false;
@@ -727,7 +737,16 @@ static void start_scan(bool user, uint32_t ms)
     }
 }
 
+static void do_connect_locked(void);
+
 static void do_connect(void)
+{
+    picoruby_nimble_proc_lock();
+    do_connect_locked();
+    picoruby_nimble_proc_unlock();
+}
+
+static void do_connect_locked(void)
 {
     int i = s_connect_slot;
     if (i < 0 || s_connecting >= 0) return;
