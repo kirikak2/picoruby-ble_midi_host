@@ -13,6 +13,7 @@
 #include <mruby/array.h>
 
 #include "../../include/ble_midi_host.h"
+#include "midi_packet.h"   /* picoruby-midi_transport */
 
 static const char *const STATUS_NAMES[] = {
     "free", "connecting", "discovering", "subscribing", "connected",
@@ -274,6 +275,66 @@ mrb_bmh_read_available(mrb_state *mrb, mrb_value self)
     return mrb_str_new(mrb, (const char *)buf, n);
 }
 
+/*
+ * For the picoruby-midibase transport (mrblib_midibase/, mruby only): the
+ * bytes of what a peripheral sent, at once, each with the time it was sent.
+ */
+static struct {
+    midi_packet_reader_t reader;
+    int64_t reading_sent, read_sent;   /* the packet being read / the byte last read */
+} s_rd[BLE_MIDI_HOST_MAX_DEVICES];
+
+static int
+read_now(void *arg, uint8_t pkt[4])
+{
+    int slot = (int)(intptr_t)arg;
+    return BLE_MIDI_HOST_dev_read_now(slot, pkt, &s_rd[slot].reading_sent) ? 4 : 0;
+}
+
+/* BLE_MIDI_HOST._read_byte(slot) -> the next MIDI byte, or nil */
+static mrb_value
+mrb_bmh_read_byte(mrb_state *mrb, mrb_value self)
+{
+    mrb_int slot;
+    mrb_get_args(mrb, "i", &slot);
+    if (slot < 0 || slot >= BLE_MIDI_HOST_MAX_DEVICES) return mrb_nil_value();
+    int b = midi_packet_reader_next(&s_rd[slot].reader, read_now, (void *)(intptr_t)slot);
+    if (b < 0) return mrb_nil_value();
+    s_rd[slot].read_sent = s_rd[slot].reading_sent;
+    return mrb_fixnum_value(b);
+}
+
+/* BLE_MIDI_HOST._read_timestamp_us(slot) -> when the byte _read_byte
+ * returned last was sent (Machine.uptime_us's clock), or nil before any */
+static mrb_value
+mrb_bmh_read_timestamp_us(mrb_state *mrb, mrb_value self)
+{
+    mrb_int slot;
+    mrb_get_args(mrb, "i", &slot);
+    if (slot < 0 || slot >= BLE_MIDI_HOST_MAX_DEVICES || s_rd[slot].read_sent == 0) return mrb_nil_value();
+    return mrb_int_value(mrb, (mrb_int)s_rd[slot].read_sent);
+}
+
+static int
+write_packet(void *arg, uint8_t cin, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    return BLE_MIDI_HOST_dev_send_packet((int)(intptr_t)arg, 0, cin, b1, b2, b3);
+}
+
+/* BLE_MIDI_HOST._write_message(slot, bytes) -> bytes sent, or -1
+ * `bytes` is one whole message as MIDIBASE.encode makes it. */
+static mrb_value
+mrb_bmh_write_message(mrb_state *mrb, mrb_value self)
+{
+    mrb_int slot;
+    mrb_value str;
+    mrb_get_args(mrb, "iS", &slot, &str);
+    size_t n = RSTRING_LEN(str);
+    int ret = midi_packet_send_message((const uint8_t *)RSTRING_PTR(str), n,
+                                       write_packet, (void *)(intptr_t)slot);
+    return mrb_fixnum_value(ret == 0 ? (mrb_int)n : -1);
+}
+
 static mrb_value
 mrb_bmh_disconnect(mrb_state *mrb, mrb_value self)
 {
@@ -313,6 +374,9 @@ mrb_picoruby_ble_midi_host_gem_init(mrb_state *mrb)
     mrb_define_class_method_id(mrb, cls, MRB_SYM(_send_packet),     mrb_bmh_send_packet,     MRB_ARGS_REQ(6));
     mrb_define_class_method_id(mrb, cls, MRB_SYM(_bytes_available), mrb_bmh_bytes_available, MRB_ARGS_REQ(1));
     mrb_define_class_method_id(mrb, cls, MRB_SYM(_read_available),  mrb_bmh_read_available,  MRB_ARGS_REQ(1));
+    mrb_define_class_method_id(mrb, cls, MRB_SYM(_read_byte),       mrb_bmh_read_byte,       MRB_ARGS_REQ(1));
+    mrb_define_class_method_id(mrb, cls, MRB_SYM(_read_timestamp_us), mrb_bmh_read_timestamp_us, MRB_ARGS_REQ(1));
+    mrb_define_class_method_id(mrb, cls, MRB_SYM(_write_message),   mrb_bmh_write_message,   MRB_ARGS_REQ(2));
     mrb_define_class_method_id(mrb, cls, MRB_SYM(_disconnect),      mrb_bmh_disconnect,      MRB_ARGS_REQ(1));
 }
 

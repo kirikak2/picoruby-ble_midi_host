@@ -31,10 +31,9 @@
 #include "host/ble_store.h"
 
 #include "nimble_owner.h"       /* picoruby-ble's ESP32 port */
-#include "ble_midi_codec.h"
-#include "midi_timed_ring.h"     /* picoruby-midi */
-#include "midi.h"
-#include "midi_route.h"
+#include "ble_midi_codec.h"      /* picoruby-midi_transport */
+#include "midi_timed_ring.h"     /* picoruby-midi_transport */
+#include "midi_transport.h"      /* picoruby-midi_transport */
 
 void ble_store_config_init(void);
 
@@ -283,7 +282,7 @@ static void rx_push(void *arg, const uint8_t pkt[4], uint16_t ts)
 {
     slot_t *s = (slot_t *)arg;
     int64_t at = ble_midi_sync_release(&s->sync, ts, s->rx_now, s->rx_budget);
-    if (!midi_timed_ring_push(s->rx, pkt, at)) {
+    if (!midi_timed_ring_push(s->rx, pkt, at, ble_midi_sync_sent_us(&s->sync))) {
         s->stats.rx_dropped++;
         return;
     }
@@ -405,7 +404,9 @@ static int on_cccd_written(uint16_t conn, const struct ble_gatt_error *error,
         read_conn(s);
         known_remember(s);
         ESP_LOGI(TAG, "slot %d: \"%s\" connected (MTU %u)", slot_index(s), s->name, (unsigned)s->mtu);
-        if (MIDI_Input_was_started() && !MIDI_Input_is_running()) MIDI_Input_start();
+        /* routes made before the link came up want the input task: whoever
+         * reads the transports (picoruby-midi) hears of it */
+        MIDI_transport_notify(s->bit, MIDI_TRANSPORT_EV_CONNECTED);
         return 0;
     }
     if (!s->security_tried
@@ -509,6 +510,7 @@ static int on_mtu(uint16_t conn, const struct ble_gatt_error *error, uint16_t mt
 
 static void slot_link_down(slot_t *s)
 {
+    bool was = s->status == BLE_MIDI_HOST_SLOT_CONNECTED;
     s->status = BLE_MIDI_HOST_SLOT_FREE;
     s->conn = BLE_HS_CONN_HANDLE_NONE;
     s->mtu = 23;
@@ -516,6 +518,7 @@ static void slot_link_down(slot_t *s)
     ble_midi_decoder_reset(&s->dec);
     ble_midi_sync_reset(&s->sync);
     if (s->rx) midi_timed_ring_clear(s->rx);
+    if (was) MIDI_transport_notify(s->bit, MIDI_TRANSPORT_EV_DISCONNECTED);
 }
 
 static void results_add(const struct ble_gap_disc_desc *d)
@@ -957,19 +960,25 @@ static const midi_transport_ops_t s_ops = {
     .transport_id    = MIDI_TRANSPORT_ID_BLE,
 };
 
+/* A slot's received packets are due: wake whoever reads them */
+static void rx_wake(void *arg)
+{
+    MIDI_transport_notify(((slot_t *)arg)->bit, MIDI_TRANSPORT_EV_DATA_READY);
+}
+
 static void register_slot(int i)
 {
     slot_t *s = &s_slots[i];
     if (s->bit != 0) return;
     s->transport.ops = &s_ops;
     s->transport.ctx = (void *)(intptr_t)i;
-    s->bit = MIDI_transport_register(&s->transport);
+    /* A packet source, and its clock is measured (Tempo's BLE source) */
+    s->bit = MIDI_transport_register_with(&s->transport,
+                                          MIDI_TRANSPORT_F_PACKET_SOURCE | MIDI_TRANSPORT_F_TRACK_CLOCK);
     if (s->bit == 0) {
         ESP_LOGW(TAG, "MIDI transport registry full: BLE-MIDI slot %d is no transport", i);
         return;
     }
-    MIDI_Input_add_packet_source(s->bit);
-    MIDI_Input_track_clock(s->bit);   /* external BPM (Tempo's BLE source) */
     ESP_LOGI(TAG, "BLE-MIDI slot %d is transport 0x%04X", i, (unsigned)s->bit);
 }
 
@@ -985,7 +994,8 @@ int BLE_MIDI_HOST_init(void)
     if (!s_slots || !s_results) goto fail;
     for (int i = 0; i < BLE_MIDI_HOST_MAX_DEVICES; i++) {
         slot_t *s = &s_slots[i];
-        if (s->rx == NULL) s->rx = midi_timed_ring_new(BLE_MIDI_HOST_RX_PACKETS, "ble_midi_host_rx");
+        if (s->rx == NULL) s->rx = midi_timed_ring_new(BLE_MIDI_HOST_RX_PACKETS, "ble_midi_host_rx",
+                                                       rx_wake, s);
         s->tx = heap_caps_calloc(BLE_MIDI_HOST_TX_PACKETS, sizeof(tx_entry_t), MALLOC_CAP_8BIT);
         s->txbuf = heap_caps_malloc(TX_BUF_MAX, MALLOC_CAP_8BIT);
         if (!s->rx || !s->tx || !s->txbuf) goto fail;
@@ -1318,6 +1328,13 @@ int BLE_MIDI_HOST_dev_read_packet(int slot, uint8_t *buf, size_t maxlen)
     return midi_timed_ring_read(s->rx, buf, maxlen);
 }
 
+bool BLE_MIDI_HOST_dev_read_now(int slot, uint8_t pkt[4], int64_t *sent_us)
+{
+    slot_t *s = slot_at(slot);
+    if (s == NULL || s->rx == NULL) return false;
+    return midi_timed_ring_pop_now(s->rx, pkt, sent_us);
+}
+
 void BLE_MIDI_HOST_set_rx_latency(int32_t us)
 {
     if (us < -1) us = -1;
@@ -1382,6 +1399,7 @@ int  BLE_MIDI_HOST_dev_send_packet(int slot, uint8_t cable, uint8_t cin, uint8_t
 }
 int  BLE_MIDI_HOST_dev_bytes_available(int slot) { (void)slot; return 0; }
 int  BLE_MIDI_HOST_dev_read_packet(int slot, uint8_t *buf, size_t maxlen) { (void)slot; (void)buf; (void)maxlen; return 0; }
+bool BLE_MIDI_HOST_dev_read_now(int slot, uint8_t pkt[4], int64_t *sent_us) { (void)slot; (void)pkt; (void)sent_us; return false; }
 int  BLE_MIDI_HOST_find(const char *name) { (void)name; return -1; }
 
 void BLE_MIDI_HOST_format_addr(const uint8_t a[6], char out[18])
