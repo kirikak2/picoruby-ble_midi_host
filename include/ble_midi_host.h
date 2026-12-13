@@ -27,7 +27,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#include "midi_transport.h"   /* picoruby-midi: midi_tmask_t */
+#include "midi_transport.h"   /* picoruby-midi_transport: midi_tmask_t */
 #include "ble_midi_host_config.h"
 
 #ifdef __cplusplus
@@ -118,6 +118,10 @@ int  BLE_MIDI_HOST_dev_send_packet(int slot, uint8_t cable, uint8_t cin,
                                    uint8_t b1, uint8_t b2, uint8_t b3);
 int  BLE_MIDI_HOST_dev_bytes_available(int slot);
 int  BLE_MIDI_HOST_dev_read_packet(int slot, uint8_t *buf, size_t maxlen);
+/* The slot's oldest packet, at once (not spaced out), and when it was sent
+ * on the local clock (esp_timer us). false when there is none. For the
+ * picoruby-midibase adapter; use it or read_packet, not both. */
+bool BLE_MIDI_HOST_dev_read_now(int slot, uint8_t pkt[4], int64_t *sent_us);
 /* Slot of a connected peripheral whose name contains `name` (-1: none) */
 int  BLE_MIDI_HOST_find(const char *name);
 
