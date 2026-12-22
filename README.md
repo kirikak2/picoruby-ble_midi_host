@@ -24,9 +24,8 @@ BLE_MIDI_HOST.rx_latency = 20             # ms (:auto by default, 0 = off)
 - Pairing (Just Works, bonded) when the peripheral asks for it.
 - Incoming messages keep the spacing of the sender's timestamps
   (`rx_latency`).
-- On ESP32, works alongside picoruby-ble's `BLE` class: its scans and
-  connects go first; ours (and reconnecting) wait until it is done. Not on
-  RP2040 / RP2350.
+- Works alongside picoruby-ble's `BLE` class: its scans and connects go
+  first; ours (and reconnecting) wait until it is done.
 - Ports: ESP32, on NimBLE through picoruby-ble's shared NimBLE owner, and
   RP2040 / RP2350 with a CYW43439 (Pico W / Pico 2 W) on BTstack. The host
   project compiles the port and defines `BLE_MIDI_HOST_ENABLED=1`; without
@@ -79,28 +78,30 @@ Pico 2 W (CYW43439). Connecting is GAP connect, then the MTU (BTstack's GATT
 client negotiates it on the first query), the MIDI service, the MIDI I/O
 characteristic and the CCCD write, with Just Works pairing first when the
 peripheral asks for it. The BTstack host is shared with
-picoruby-ble_midi_device: picoruby-midi_transport's
-`ports/rp2040/ble_midi_btstack.c` sets it up once and powers the HCI while
-either gem uses it.
+picoruby-ble_midi_device and picoruby-ble's `BLE` class: the host is a client
+of picoruby-ble's shared owner (`ports/rp2040/btstack_owner.h`), which sets
+BTstack up once, powers the HCI while any client holds it, and hands each
+link's events and the scan's reports to the client that made them.
 
 The build (R2P2's `CMakeLists.txt`, where there is a CYW43):
 
-- defines `BLE_MIDI_RP2_BTSTACK=1` (the shared host) and
-  `BLE_MIDI_HOST_ENABLED=1`;
+- defines `BLE_MIDI_HOST_ENABLED=1`;
 - defines `BLE_MIDI_HOST_MAX_DEVICES` for libmruby too (the build config):
   the Ruby binding sizes its arrays with it;
-- adds picoruby-midi_transport's `include/` and `ports/rp2040`, and this
-  gem's `include/`, to the include path;
+- compiles picoruby-ble's `ports/rp2040` (the shared owner), and adds
+  picoruby-midi_transport's `include/`, picoruby-ble's `ports/rp2040` and
+  this gem's `include/` to the include path;
 - keeps `BLE_MIDI_HOST_MAX_DEVICES` within BTstack's links
   (`MAX_NR_HCI_CONNECTIONS` in picoruby-ble's `btstack_config.h`), one of
-  which is picoruby-ble_midi_device's. R2P2 has 2 links and 1 device.
+  which is picoruby-ble_midi_device's and one the `BLE` class's. R2P2 has 3
+  links and 1 device, and 2 GATT clients (`MAX_NR_GATT_CLIENTS`: the host's
+  and a `BLE` central's).
 
 Limits, against the ESP32 port:
 
 - The CYW43 must be up first: `CYW43.init` in Ruby.
-- Not alongside picoruby-ble's `BLE` class, which sets the same BTstack up
-  for itself. Use one or the other in a script (why: Midori's
-  docs/BLE_MIDI.md §3.3).
+- Scanning and connection setup are claimed from the shared owner: while
+  the `BLE` class scans or connects, ours wait and go on after it.
 - No task of its own. R2P2 runs the CYW43 in poll mode, so BTstack and its
   callbacks run only where the async_context is polled (picoruby-machine's
   scheduler hook and idle); scanning and connecting call BTstack from the
@@ -113,7 +114,10 @@ Limits, against the ESP32 port:
   connected again automatically: `auto_connect` is only stored.
 - Checked on a Pico 2 W (RP2350) with R2P2 and picoruby-midibase, sending
   and receiving with an OP-1 field. Not checked yet: a peripheral that asks
-  for pairing, and the host and picoruby-ble_midi_device at the same time.
+  for pairing. Checked: the host and picoruby-ble_midi_device at the same
+  time (an OP-1 field and a Mac, both ways), and the host next to a `BLE`
+  class scan (the link and its notes stay up; the host's own scan waits for
+  the `BLE` class's and runs after it).
   A Pico W (RP2040) builds the same port, but R2P2's RP2040 build is
   femtoruby only, without picoruby-midibase.
 

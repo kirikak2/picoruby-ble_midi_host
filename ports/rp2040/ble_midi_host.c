@@ -2,9 +2,9 @@
  * PicoRuby BLE-MIDI Host - RP2040 / RP2350 port (CYW43439 + BTstack:
  * Pico W / Pico 2 W)
  *
- * The API of the ESP32 (NimBLE) port on the BTstack host that
- * picoruby-midi_transport's ports/rp2040/ble_midi_btstack.c shares with
- * picoruby-ble_midi_device.
+ * The API of the ESP32 (NimBLE) port, as a client of picoruby-ble's shared
+ * BTstack host (ports/rp2040/btstack_owner.h), next to
+ * picoruby-ble_midi_device and the BLE class.
  *
  *   BTstack (polled, thread context): scan reports, GAP events, the GATT
  *                      client's results and notifications -> decoder ->
@@ -19,12 +19,13 @@
  *
  * Differences from the ESP32 port:
  *   - CYW43 must be up first (CYW43.init in Ruby).
- *   - Not alongside the Ruby BLE class (it sets the same BTstack up).
+ *   - Scanning and connection setup are claimed from the owner: the BLE
+ *     class's (of higher priority) go first, ours wait and come back after.
  *   - Remembered peripherals are kept in RAM (until reset), and are not
  *     reconnected automatically (auto_connect is only stored).
  *   - BTstack's btstack_config.h (picoruby-ble) sets how many links there
  *     can be; BLE_MIDI_HOST_MAX_DEVICES should stay within it (one link is
- *     for picoruby-ble_midi_device).
+ *     for picoruby-ble_midi_device, one for the BLE class).
  *
  * Built with BLE_MIDI_HOST_ENABLED=1 (picoruby-r2p2's CMakeLists.txt sets it
  * where there is a CYW43); stubs otherwise.
@@ -66,8 +67,9 @@ int BLE_MIDI_HOST_parse_addr(const char *s, uint8_t a[6])
 
 #include "btstack.h"
 #include "hardware/sync.h"
+#include "pico/time.h"
 
-#include "ble_midi_btstack.h"   /* picoruby-midi_transport ports/rp2040 */
+#include "btstack_owner.h"      /* picoruby-ble ports/rp2040 */
 #include "ble_midi_codec.h"     /* picoruby-midi_transport */
 #include "midi_timed_ring.h"    /* picoruby-midi_transport */
 #include "midi_transport.h"     /* picoruby-midi_transport */
@@ -156,12 +158,17 @@ static volatile int32_t s_rx_latency = BLE_MIDI_HOST_RX_LATENCY_US;
 static uint8_t s_svc_uuid[16];
 static uint8_t s_chr_uuid[16];
 
-static ble_midi_bt_client_t s_client;
+static picoruby_btstack_client_t s_client;
 static void gatt_event(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size);
+
+static inline int64_t now_us(void)
+{
+    return (int64_t)time_us_64();
+}
 
 static inline uint16_t now_ts(void)
 {
-    return (uint16_t)((ble_midi_bt_now_us() / 1000) & BLE_MIDI_TS_MASK);
+    return (uint16_t)((now_us() / 1000) & BLE_MIDI_TS_MASK);
 }
 
 static slot_t *slot_at(int i)
@@ -432,7 +439,7 @@ static void gatt_event(uint8_t packet_type, uint16_t channel, uint8_t *packet, u
         slot_t *s = slot_by_conn(gatt_event_notification_get_handle(packet));
         if (s == NULL || gatt_event_notification_get_value_handle(packet) != s->chr.value_handle) break;
         s->stats.rx_packets++;
-        s->rx_now = ble_midi_bt_now_us();
+        s->rx_now = now_us();
         s->rx_budget = rx_budget(s);
         ble_midi_decode(&s->dec, gatt_event_notification_get_value(packet),
                         gatt_event_notification_get_value_length(packet), rx_push, s);
@@ -459,12 +466,22 @@ static void gatt_event(uint8_t packet_type, uint16_t channel, uint8_t *packet, u
  * Scanning
  * ------------------------------------------------------------------- */
 
+/* Scanning and connection setup are claimed from the shared host: let go
+ * when neither is going on */
+static void central_done(void)
+{
+    if (!s_scanning && s_connecting < 0 && s_connect_slot < 0) {
+        picoruby_btstack_unclaim(&s_client, PICORUBY_BTSTACK_PROC_CENTRAL);
+    }
+}
+
 static void scan_stop_now(void)
 {
     btstack_run_loop_remove_timer(&s_scan_timer);
-    if (s_scan_running) gap_stop_scan();
+    if (s_scan_running) picoruby_btstack_scan(&s_client, false);
     s_scan_running = false;
     s_scanning = false;
+    central_done();
 }
 
 static void do_connect(void);
@@ -478,10 +495,14 @@ static void scan_timeout(btstack_timer_source_t *ts)
 
 static void scan_begin(void)
 {
-    if (!s_scanning || s_scan_running || !s_held || !ble_midi_bt_ready()) return;
+    if (!s_scanning || s_scan_running || !s_held || !picoruby_btstack_ready()) return;
+    if (s_connecting >= 0) return;
+    /* the BLE class may be scanning (it has priority): then ours waits for
+     * proc_free */
+    if (!picoruby_btstack_claim(&s_client, PICORUBY_BTSTACK_PROC_CENTRAL)) return;
     /* active (scan responses carry the names), 30 ms every 30 ms */
     gap_set_scan_parameters(1, 0x30, 0x30);
-    gap_start_scan();
+    picoruby_btstack_scan(&s_client, true);
     s_scan_running = true;
     btstack_run_loop_set_timer_handler(&s_scan_timer, scan_timeout);
     btstack_run_loop_set_timer(&s_scan_timer, s_scan_ms);
@@ -547,19 +568,26 @@ static void results_add(const uint8_t *packet)
 static void do_connect(void)
 {
     if (s_connect_slot < 0 || s_connecting >= 0) return;
-    if (!s_held || !ble_midi_bt_ready()) return;
-    if (s_scan_running) scan_stop_now();   /* connect when the scan is off */
+    if (!s_held || !picoruby_btstack_ready()) return;
+    if (!picoruby_btstack_claim(&s_client, PICORUBY_BTSTACK_PROC_CENTRAL)) return;   /* proc_free */
+    if (s_scan_running) {   /* connect when the scan is off */
+        btstack_run_loop_remove_timer(&s_scan_timer);
+        picoruby_btstack_scan(&s_client, false);
+        s_scan_running = false;
+        s_scanning = false;
+    }
     slot_t *s = &s_slots[s_connect_slot];
     gap_set_connection_parameters(0x0060, 0x0030,
                                   BLE_MIDI_HOST_CONN_ITVL_MIN, BLE_MIDI_HOST_CONN_ITVL_MAX,
                                   0, 200,      /* latency, supervision timeout 2 s */
                                   0x0000, 0x0000);
-    uint8_t rc = gap_connect(s->addr, (bd_addr_type_t)s->addr_type);
+    uint8_t rc = picoruby_btstack_connect(&s_client, s->addr, (bd_addr_type_t)s->addr_type);
     if (rc != ERROR_CODE_SUCCESS) {
         printf("BLE-MIDI host: slot %d: connect failed (0x%02X)\n", s_connect_slot, rc);
         s->stats.last_error = rc;
         s_connect_slot = -1;
         slot_link_down(s);
+        central_done();
         return;
     }
     s_connecting = s_connect_slot;
@@ -571,6 +599,7 @@ static void on_connection_complete(const uint8_t *packet)
     if (s_connecting < 0) return;
     slot_t *s = &s_slots[s_connecting];
     s_connecting = -1;
+    central_done();     /* the connection setup ended */
     uint8_t status = gap_subevent_le_connection_complete_get_status(packet);
     if (status != ERROR_CODE_SUCCESS) {
         printf("BLE-MIDI host: slot %d: connect failed (0x%02X)\n", slot_index(s), status);
@@ -664,8 +693,9 @@ static void client_ready(void)
     do_connect();
 }
 
-static void client_down(void)
+static void client_down(int reason)
 {
+    (void)reason;
     s_scan_running = false;
     s_scanning = false;
     btstack_run_loop_remove_timer(&s_scan_timer);
@@ -686,19 +716,42 @@ static void client_work(void)
     for (int i = 0; i < BLE_MIDI_HOST_MAX_DEVICES; i++) tx_flush(&s_slots[i]);
 }
 
-static ble_midi_bt_client_t s_client = {
+/* The BLE class took the scan / connection setup: the owner has stopped
+ * it. The scan goes on (until its timer) and the connection is set up
+ * again after proc_free. */
+static void client_yield(int proc)
+{
+    if (proc != PICORUBY_BTSTACK_PROC_CENTRAL) return;
+    s_scan_running = false;
+    if (s_connecting >= 0) {
+        s_connect_slot = s_connecting;
+        s_connecting = -1;
+    }
+}
+
+static void client_proc_free(int proc)
+{
+    if (proc != PICORUBY_BTSTACK_PROC_CENTRAL) return;
+    do_connect();
+    scan_begin();
+}
+
+static picoruby_btstack_client_t s_client = {
     .name = "BLE-MIDI host",
+    .priority = 0,
     .on_ready = client_ready,
-    .on_down = client_down,
+    .on_reset = client_down,
     .on_event = on_event,
     .on_work = client_work,
+    .yield = client_yield,
+    .proc_free = client_proc_free,
 };
 
 static void do_disable(void)
 {
     scan_stop_now();
     if (s_connecting >= 0) {
-        gap_connect_cancel();
+        picoruby_btstack_connect_cancel(&s_client);
         slot_link_down(&s_slots[s_connecting]);
         s_connecting = -1;
     }
@@ -712,7 +765,7 @@ static void do_disable(void)
         if (s->status != BLE_MIDI_HOST_SLOT_FREE) slot_link_down(s);
     }
     s_held = false;
-    ble_midi_bt_release(&s_client);
+    picoruby_btstack_release(&s_client);
 }
 
 /* ---------------------------------------------------------------------
@@ -797,7 +850,7 @@ int BLE_MIDI_HOST_enable(bool on)
     s_wanted = on;
     if (on) {
         if (!s_held) {
-            if (ble_midi_bt_acquire(&s_client) != 0) {
+            if (picoruby_btstack_acquire(&s_client) != 0) {
                 s_wanted = false;
                 return -1;
             }
@@ -810,7 +863,7 @@ int BLE_MIDI_HOST_enable(bool on)
 }
 
 bool BLE_MIDI_HOST_is_enabled(void) { return s_wanted; }
-bool BLE_MIDI_HOST_is_ready(void) { return s_held && ble_midi_bt_ready(); }
+bool BLE_MIDI_HOST_is_ready(void) { return s_held && picoruby_btstack_ready(); }
 
 void BLE_MIDI_HOST_set_auto_connect(bool on) { s_auto = on; }
 bool BLE_MIDI_HOST_auto_connect(void) { return s_auto; }
@@ -905,11 +958,12 @@ void BLE_MIDI_HOST_disconnect(int slot)
     if (s == NULL || s->status == BLE_MIDI_HOST_SLOT_FREE) return;
     if (s->status == BLE_MIDI_HOST_SLOT_CONNECTING) {
         if (s_connecting == slot) {
-            gap_connect_cancel();
+            picoruby_btstack_connect_cancel(&s_client);
             s_connecting = -1;
         }
         if (s_connect_slot == slot) s_connect_slot = -1;
         slot_link_down(s);
+        central_done();
         return;
     }
     /* HCI_EVENT_DISCONNECTION_COMPLETE frees the slot */
@@ -1028,7 +1082,7 @@ int BLE_MIDI_HOST_dev_send_packet(int slot, uint8_t cable, uint8_t cin,
     s->tx_head = next;
     restore_interrupts(irq);
     s->stats.tx_messages++;
-    ble_midi_bt_request(&s_client);
+    picoruby_btstack_request(&s_client);
     return 0;
 }
 
