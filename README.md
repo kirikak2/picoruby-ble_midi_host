@@ -92,10 +92,11 @@ The build (R2P2's `CMakeLists.txt`, where there is a CYW43):
   picoruby-midi_transport's `include/`, picoruby-ble's `ports/rp2040` and
   this gem's `include/` to the include path;
 - keeps `BLE_MIDI_HOST_MAX_DEVICES` within BTstack's links
-  (`MAX_NR_HCI_CONNECTIONS` in picoruby-ble's `btstack_config.h`), one of
-  which is picoruby-ble_midi_device's and one the `BLE` class's. R2P2 has 3
-  links and 1 device, and 2 GATT clients (`MAX_NR_GATT_CLIENTS`: the host's
-  and a `BLE` central's).
+  (`MAX_NR_HCI_CONNECTIONS`, 1 by default in picoruby-ble's
+  `btstack_config.h`), one of which is picoruby-ble_midi_device's and one
+  the `BLE` class's. R2P2's build defines 3 links and 1 device, and 2 GATT
+  clients (`MAX_NR_GATT_CLIENTS`: the host's and a `BLE` central's), for
+  the whole target (the BTstack sources read them too).
 
 Limits, against the ESP32 port:
 
