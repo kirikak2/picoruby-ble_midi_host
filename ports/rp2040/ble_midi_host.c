@@ -504,6 +504,7 @@ static void scan_begin(void)
     gap_set_scan_parameters(1, 0x30, 0x30);
     picoruby_btstack_scan(&s_client, true);
     s_scan_running = true;
+    btstack_run_loop_remove_timer(&s_scan_timer);   /* still in after a yield */
     btstack_run_loop_set_timer_handler(&s_scan_timer, scan_timeout);
     btstack_run_loop_set_timer(&s_scan_timer, s_scan_ms);
     btstack_run_loop_add_timer(&s_scan_timer);
