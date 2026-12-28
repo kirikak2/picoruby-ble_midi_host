@@ -10,6 +10,7 @@
 #include <mruby/class.h>
 #include <mruby/string.h>
 #include <mruby/hash.h>
+#include <mruby/numeric.h>
 #include <mruby/array.h>
 
 #include "../../include/ble_midi_host.h"
@@ -312,7 +313,9 @@ mrb_bmh_read_timestamp_us(mrb_state *mrb, mrb_value self)
     mrb_int slot;
     mrb_get_args(mrb, "i", &slot);
     if (slot < 0 || slot >= BLE_MIDI_HOST_MAX_DEVICES || s_rd[slot].read_sent == 0) return mrb_nil_value();
-    return mrb_int_value(mrb, (mrb_int)s_rd[slot].read_sent);
+    /* 64-bit: past mrb_int it becomes a Bignum, as Machine.uptime_us does,
+     * instead of wrapping (a 32-bit mrb_int holds about 35 minutes) */
+    return mrb_int64_value(mrb, s_rd[slot].read_sent);
 }
 
 static int
