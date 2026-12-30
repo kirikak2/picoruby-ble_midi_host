@@ -71,6 +71,11 @@
 #define BLE_MIDI_HOST_TX_BATCH_US 1000
 #endif
 
+/* A write NimBLE refused (no buffers yet) is tried again after this */
+#ifndef BLE_MIDI_HOST_TX_RETRY_US
+#define BLE_MIDI_HOST_TX_RETRY_US 2000
+#endif
+
 #ifndef BLE_MIDI_HOST_TASK_CORE
 #ifdef CONFIG_BT_NIMBLE_PINNED_TO_CORE
 #define BLE_MIDI_HOST_TASK_CORE CONFIG_BT_NIMBLE_PINNED_TO_CORE
